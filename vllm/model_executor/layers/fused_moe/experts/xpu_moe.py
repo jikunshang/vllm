@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
@@ -72,6 +72,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         # GEMM2 input (the activation output) is produced inside the fused
         # kernel and stays in the activation dtype.
         self._emulate_mxfp8_inputs = moe_config.qat_activation_key == kMxfp8Dynamic
+        self._require_unquantized_post_gemm2_hook = False
 
     @staticmethod
     def _uses_unquantized_inputs() -> bool:
@@ -193,6 +194,31 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             gemm1_clamp_limit=self.gemm1_clamp_limit,
         )
         self._weight_bindings = weight_bindings
+        if (
+            self._require_unquantized_post_gemm2_hook
+            and not self.supports_unquantized_post_gemm2_hook()
+        ):
+            raise NotImplementedError(
+                f"{type(self).__name__} cannot run an unquantized-activation "
+                "post_gemm2_hook on this GPU/environment (reference path or "
+                "quantized activation recipe)."
+            )
+
+    def supports_unquantized_post_gemm2_hook(self) -> bool:
+        """Whether this experts instance runs unquantized activations with
+        post_gemm2_hook support (not the Python reference path or quantized
+        activation recipes)."""
+        if self.quant_dtype is not None and not self.expects_unquantized_inputs:
+            return False
+        impl = self.fused_moe_impl
+        if impl is None:
+            return True
+        if getattr(impl, "_use_ref", False):
+            return False
+        recipe = getattr(impl, "recipe", "bf16")
+        if recipe == "mxfp4_fp8":
+            return False
+        return recipe == "bf16" or bool(getattr(impl, "_uses_xe2", False))
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Bind XpuFusedMoe and prepack weights in place for this device's GEMM."""
@@ -238,17 +264,34 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         hooked_topk_ids = (
             topk_ids if self._uses_post_gemm2_hook(hidden_states.size(0)) else None
         )
-        if hooked_topk_ids is not None and apply_router_weight_on_input:
-            raise NotImplementedError(
-                "post_gemm2_hook needs unweighted GEMM2 rows; it does not "
-                "support router weights on the input."
-            )
         if self.moe_config.ep_size > 1:
             # Avoid topk_ids = -1, remap them to an
             # expert not owned by this rank so they are skipped.
             sentinel = global_num_experts - 1 if self.moe_config.ep_rank == 0 else 0
             topk_ids = torch.where(topk_ids < 0, sentinel, topk_ids)
-        self._apply_experts(
+        if hooked_topk_ids is None:
+            self._apply_experts(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                expert_map,
+                a1q_scale,
+            )
+            return
+        if apply_router_weight_on_input:
+            raise NotImplementedError(
+                "post_gemm2_hook needs unweighted GEMM2 rows; it does not "
+                "support router weights on the input."
+            )
+        if self._lora_context is not None:
+            raise NotImplementedError(
+                "post_gemm2_hook needs unweighted GEMM2 rows; it does not "
+                "support LoRA."
+            )
+        unfinalized = self._apply_experts(
             output,
             hidden_states,
             w1,
@@ -257,7 +300,17 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             topk_ids,
             expert_map,
             a1q_scale,
-            hooked_topk_ids,
+            finalize=False,
+        )
+        self._run_post_gemm2_hook(
+            permuted_moe_output(
+                unfinalized.gemm2_output,
+                topk_weights,
+                hooked_topk_ids,
+                expert_map,
+                unfinalized.row_map,
+            ),
+            output,
         )
 
     def _apply_experts(
@@ -270,23 +323,13 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         topk_ids: torch.Tensor,
         expert_map: torch.Tensor | None,
         a1q_scale: torch.Tensor | None,
-        hooked_topk_ids: torch.Tensor | None = None,
-    ) -> None:
+        finalize: bool = True,
+    ) -> Any:
+        """Run the fused MoE; with `finalize=False`, return its unreduced
+        GEMM2 rows and row map instead of writing `output`."""
         assert self.fused_moe_impl is not None
         hooks = {}
-        if hooked_topk_ids is not None:
-            if self._lora_context is not None:
-                raise NotImplementedError(
-                    "post_gemm2_hook needs unweighted GEMM2 rows; it does not "
-                    "support LoRA."
-                )
-            hooks = self._post_gemm2_hooks(
-                output, topk_weights, hooked_topk_ids, expert_map
-            )
-            # moe_gather still runs after the hook; the hook's output replaces
-            # its weighted sum, which goes to a scratch buffer.
-            output = torch.empty_like(output)
-        elif self._lora_context is not None:
+        if self._lora_context is not None:
             hooks = self._lora_hooks(
                 self._lora_context,
                 hidden_states,
@@ -294,45 +337,15 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 topk_ids,
                 expert_map,
             )
-        self.fused_moe_impl.apply(
+        return self.fused_moe_impl.apply(
             output=output,
             hidden_states=hidden_states,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             a1q_scale=a1q_scale,
+            finalize=finalize,
             **hooks,
         )
-
-    def _post_gemm2_hooks(
-        self,
-        output: torch.Tensor,
-        topk_weights: torch.Tensor,
-        topk_ids: torch.Tensor,
-        expert_map: torch.Tensor | None,
-    ) -> dict[str, Callable[..., None]]:
-        """Builds the XpuFusedMoe `output_hook` that hands the unweighted
-        GEMM2 rows to `post_gemm2_hook`, which writes the finalized `output`.
-
-        gemm2_output holds one row per (token, topk) pair grouped by expert;
-        `row_map` gives each pair's row. Remote (EP) and padding routes map to
-        -1 in the `UnfinalizedMoEOutput`.
-        """
-        hook = self.post_gemm2_hook
-        assert hook is not None
-
-        def output_hook(
-            gemm2_output: torch.Tensor,
-            act_output: torch.Tensor,
-            row_map: torch.Tensor,
-        ):
-            hook(
-                permuted_moe_output(
-                    gemm2_output, topk_weights, topk_ids, expert_map, row_map
-                ),
-                output,
-            )
-
-        return dict(output_hook=output_hook)
 
     def _lora_hooks(
         self,

@@ -29,6 +29,7 @@ from vllm.triton_utils import (
     triton,
     use_tensor_descriptor,
 )
+from vllm.triton_utils.allocation import set_triton_allocator
 from vllm.utils.torch_utils import direct_register_custom_op
 
 _BLOCK_T = 16
@@ -119,6 +120,8 @@ def _launch(
         assert cos_sin_cache.shape[-1] == head_dim, "partial rotary unsupported"
         assert cos_sin_cache.stride(-1) == 1
     grid = (triton.cdiv(num_tokens, _BLOCK_T), num_q_heads + num_kv_heads)
+    if use_td:
+        set_triton_allocator(qkv.device)
     _qk_norm_rope_kernel[grid](
         qkv,
         qkv.stride(0),

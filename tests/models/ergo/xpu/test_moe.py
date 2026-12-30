@@ -4,11 +4,10 @@
 renormalized, scaled weights, ReLU² experts, each route RMS-normalized with
 its expert's scale by the experts' `post_gemm2_hook`, and the shared expert)
 against an fp32 torch reference, for both XPU experts kernels: `XPUExperts`
-(the default; its hook runs through the vllm-xpu-kernels `output_hook`) and
-`TritonExperts` (`moe_backend="triton"`), and for MXFP4 and MXFP8 experts,
-whose GEMM1 input is rounded to MXFP8 as in training: `XPUExpertsMxFp4` and
-`XPUExpertsMxFp8` where they run bf16 activations, else and with
-`moe_backend="triton"` the Ergo Triton experts `ErgoXpuMxExperts`."""
+(the default; its hook runs through `XpuFusedMoe.apply(..., finalize=False)`)
+and `TritonExperts` (`moe_backend="triton"`), and for MXFP4 and MXFP8 experts
+(`XPUExpertsMxFp4` and `XPUExpertsMxFp8` where they run bf16 activations, with
+GEMM1 inputs rounded to MXFP8 as in training)."""
 
 from contextlib import contextmanager
 
@@ -170,15 +169,27 @@ def _ergo_moe(tmp_path, moe_backend, quant, num_experts, inter, gen, spread=Fals
         cleanup_dist_env_and_memory()
 
 
+def _auto_runs_xpu_mx_experts() -> bool:
+    if not current_platform.is_xpu():
+        return False
+    from vllm.model_executor.layers.fused_moe.experts.xpu_moe import XPUExperts
+
+    return XPUExperts._uses_unquantized_inputs()
+
+
+_XPU_MX_ONLY = pytest.mark.skipif(
+    not _auto_runs_xpu_mx_experts(),
+    reason="XPUExperts runs quantized MX activations on this GPU",
+)
+
+
 @pytest.mark.parametrize(
     "moe_backend,quant",
     [
         ("auto", None),
         ("triton", None),
-        ("auto", "mxfp4"),
-        ("auto", "mxfp8"),
-        ("triton", "mxfp4"),
-        ("triton", "mxfp8"),
+        pytest.param("auto", "mxfp4", marks=_XPU_MX_ONLY),
+        pytest.param("auto", "mxfp8", marks=_XPU_MX_ONLY),
     ],
 )
 @pytest.mark.parametrize("num_experts,inter", [(256, 512), (64, 1024)])
@@ -192,7 +203,6 @@ def test_moe_block_matches_torch(
         XPUExpertsMxFp4,
         XPUExpertsMxFp8,
     )
-    from vllm.models.ergo.xpu.mx import ErgoXpuMxExperts, uses_triton_mx_experts
 
     gen = torch.Generator().manual_seed(num_experts * 1000 + tokens)
     with _ergo_moe(tmp_path, moe_backend, quant, num_experts, inter, gen) as (
@@ -209,8 +219,6 @@ def test_moe_block_matches_torch(
             "mxfp4": XPUExpertsMxFp4,
             "mxfp8": XPUExpertsMxFp8,
         }[quant]
-        if quant and uses_triton_mx_experts(moe_backend):
-            expected = ErgoXpuMxExperts
         assert isinstance(kernel.fused_experts, expected)
         assert kernel.fused_experts.post_gemm2_hook is not None
         x = _check_block(config, block, w, cfg, quant, tokens, num_experts, gen)
@@ -249,16 +257,16 @@ def _check_block(config, block, w, cfg, quant, tokens, num_experts, gen):
     return x
 
 
-@pytest.mark.parametrize("moe_backend", ["auto", "triton"])
 @pytest.mark.parametrize("quant", ["mxfp4", "mxfp8"])
-def test_moe_block_mx_scales_per_group_and_expert(tmp_path, moe_backend, quant):
+@_XPU_MX_ONLY
+def test_moe_block_mx_scales_per_group_and_expert(tmp_path, quant):
     """MX block scales that differ between the K groups of a row and between
     experts (`2^-3` to `2^3`). The per-route RMSNorm cancels any scale error
-    that is uniform over an expert's rows (the kernel test `test_mx_moe_w16`
-    covers those); a scale read from the wrong group, row or expert, or decoded
-    wrongly for some codes, changes the normalized routes and fails here."""
+    that is uniform over an expert's rows; a scale read from the wrong group,
+    row or expert, or decoded wrongly for some codes, changes the normalized
+    routes and fails here."""
     gen = torch.Generator().manual_seed(7)
-    with _ergo_moe(tmp_path, moe_backend, quant, 64, 1024, gen, spread=True) as (
+    with _ergo_moe(tmp_path, "auto", quant, 64, 1024, gen, spread=True) as (
         config,
         block,
         w,
@@ -266,54 +274,6 @@ def test_moe_block_mx_scales_per_group_and_expert(tmp_path, moe_backend, quant):
     ):
         block.process_weights_after_loading()
         _check_block(config, block, w, cfg, quant, 200, 64, gen)
-
-
-@pytest.mark.parametrize("quant", ["mxfp4", "mxfp8"])
-@pytest.mark.parametrize("tokens", [1, 200])
-def test_triton_mx_hook_gets_original_topk_ids(tmp_path, quant, tokens):
-    """`ErgoXpuMxExperts` hands the per-route norm the router's own expert
-    ids, which index the norm scales: renumbered ids (as the OCP MX
-    emulation experts make for small batches) would pick other experts'
-    scales."""
-    from vllm.forward_context import set_forward_context
-
-    gen = torch.Generator().manual_seed(tokens)
-    with _ergo_moe(tmp_path, "triton", quant, 256, 512, gen) as (config, block, w, _):
-        block.process_weights_after_loading()
-        fused = block.experts.routed_experts.quant_method.moe_kernel.fused_experts
-        seen = []
-        ergo_hook = fused.post_gemm2_hook
-
-        def spy(unfinalized, output):
-            seen.append(unfinalized.topk_ids.clone())
-            ergo_hook(unfinalized, output)
-
-        ids = _route(tokens, 256, gen)
-        x = _inputs(w["gate_kernel"], ids, gen)
-        fused.post_gemm2_hook = spy
-        try:
-            with set_forward_context(None, config), torch.inference_mode():
-                block(x.to(DEVICE))
-        finally:
-            fused.post_gemm2_hook = ergo_hook
-    assert len(seen) == 1
-    torch.testing.assert_close(
-        seen[0].cpu().long().sort(-1).values, ids.sort(-1).values, rtol=0, atol=0
-    )
-
-
-def _auto_runs_xpu_mx_experts() -> bool:
-    if not current_platform.is_xpu():
-        return False
-    from vllm.models.ergo.xpu.mx import uses_triton_mx_experts
-
-    return not uses_triton_mx_experts("auto")
-
-
-_XPU_MX_ONLY = pytest.mark.skipif(
-    not _auto_runs_xpu_mx_experts(),
-    reason="MX experts run on the Ergo Triton kernel on this GPU",
-)
 
 
 def _kernel_has_env(name: str) -> bool:
